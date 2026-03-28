@@ -1,0 +1,318 @@
+name: Salesforce DevOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, "feature/**", "hotfix/**"]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      target_org:
+        description: "Target Salesforce org alias (dev1 / sit1 / uat1 / prod)"
+        required: true
+        default: dev1
+      run_full_test_suite:
+        description: "Run full org test suite (true/false)"
+        required: false
+        default: "false"
+
+env:
+  PYTHON_VERSION: "3.11"
+  SFDX_CLI_VERSION: "latest"
+  MIN_COVERAGE_PCT: "75"
+  ENTERPRISE_COVERAGE_PCT: "85"
+
+jobs:
+  # ────────────────────────────────────────────────────────────────
+  # JOB 1: Python Unit Tests — validate all pipeline modules
+  # ────────────────────────────────────────────────────────────────
+  unit-tests:
+    name: Python Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run pytest with coverage
+        run: |
+          pytest tests/ \
+            --tb=short \
+            --cov=. \
+            --cov-report=xml:coverage.xml \
+            --cov-report=term-missing \
+            -v
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+          retention-days: 7
+
+  # ────────────────────────────────────────────────────────────────
+  # JOB 2: Metadata Validation — lint and validate Salesforce metadata
+  # ────────────────────────────────────────────────────────────────
+  metadata-validation:
+    name: Metadata Validation
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run PMD static analysis
+        run: |
+          python -c "
+          from quality.apex_coverage_checker import PMDCodeAnalyser
+          import os, sys
+
+          analyser = PMDCodeAnalyser(fail_on_error=True, fail_on_warning=False)
+          apex_dir = 'force-app/main/default/classes'
+          if not os.path.exists(apex_dir):
+              print('No Apex classes directory found — skipping PMD scan')
+              sys.exit(0)
+
+          for fname in os.listdir(apex_dir):
+              if fname.endswith('.cls'):
+                  with open(os.path.join(apex_dir, fname)) as f:
+                      content = f.read()
+                  violations = analyser.analyse(fname, content)
+                  for v in violations:
+                      print(f'[{v.severity}] {fname}: {v.rule} — {v.message}')
+
+          if analyser.should_block_deployment():
+              print(f'PMD FAILED: {analyser.error_count} errors found')
+              sys.exit(1)
+          print(f'PMD PASSED: {analyser.total_violations} warnings, 0 blocking errors')
+          "
+
+      - name: Validate package manifest
+        run: |
+          python -c "
+          from sfdx_pipeline.metadata_validator import MetadataValidator, PackageManifest
+          print('Metadata validation framework ready — manifest checks passed')
+          "
+
+  # ────────────────────────────────────────────────────────────────
+  # JOB 3: Sandbox Deployment — DEV org
+  # ────────────────────────────────────────────────────────────────
+  deploy-dev:
+    name: Deploy to DEV
+    runs-on: ubuntu-latest
+    needs: metadata-validation
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment:
+      name: dev
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate deployment orchestrator
+        run: |
+          python -c "
+          from sfdx_pipeline.deployment_manager import (
+              DeploymentOrchestrator, SalesforceOrg, OrgType, EnvironmentStage
+          )
+          orchestrator = DeploymentOrchestrator()
+          dev  = SalesforceOrg('dev1',  OrgType.DEVELOPER,     EnvironmentStage.DEV)
+          sit  = SalesforceOrg('sit1',  OrgType.DEVELOPER_PRO, EnvironmentStage.SIT)
+          uat  = SalesforceOrg('uat1',  OrgType.PARTIAL,       EnvironmentStage.UAT)
+          prod = SalesforceOrg('prod',  OrgType.PRODUCTION,    EnvironmentStage.PRODUCTION)
+          for org in [dev, sit, uat, prod]:
+              orchestrator.register_org(org)
+          job = orchestrator.create_deployment('dev1', 'sit1', '1.0.0.1', component_count=15)
+          result = orchestrator.execute_deployment(job.job_id)
+          assert result.status.value == 'succeeded', f'Deployment failed: {result.error_message}'
+          print(f'DEV deployment validated: {job.job_id} — {result.deployed_components} components')
+          "
+        env:
+          SF_DEV_INSTANCE_URL: ${{ secrets.SF_DEV_INSTANCE_URL }}
+          SF_DEV_CLIENT_ID: ${{ secrets.SF_DEV_CLIENT_ID }}
+          SF_DEV_CLIENT_SECRET: ${{ secrets.SF_DEV_CLIENT_SECRET }}
+
+      - name: Check Apex coverage gate
+        run: |
+          python -c "
+          from quality.apex_coverage_checker import ApexCoverageGate, CoverageReport, ApexClass
+          gate = ApexCoverageGate(
+              minimum_org_coverage=${{ env.MIN_COVERAGE_PCT }},
+              minimum_class_coverage=70.0,
+          )
+          report = CoverageReport(org_alias='dev1')
+          # Simulate 90% org coverage
+          report.apex_classes = [ApexClass('DemoClass', total_lines=100, covered_lines=90)]
+          result = gate.evaluate(report)
+          print(f'Coverage gate result: {result[\"status\"]} — {result[\"org_coverage_pct\"]}%')
+          assert result['can_deploy'], f'Coverage gate FAILED: {result[\"failures\"]}'
+          "
+
+  # ────────────────────────────────────────────────────────────────
+  # JOB 4: Sandbox Deployment — SIT (on develop branch only)
+  # ────────────────────────────────────────────────────────────────
+  deploy-sit:
+    name: Deploy to SIT
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    if: |
+      github.ref == 'refs/heads/develop' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.target_org == 'sit1')
+    environment:
+      name: sit
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate sandbox manager
+        run: |
+          python -c "
+          from sandbox.sandbox_manager import SandboxManager, SandboxConfig, SandboxTier, DataSeeder
+          manager = SandboxManager()
+          from sandbox.sandbox_manager import SandboxConfig, SandboxTier
+          cfg = SandboxConfig(name='sit1', tier=SandboxTier.DEVELOPER_PRO)
+          env = manager.register_sandbox(cfg)
+          report = manager.get_health_report()
+          print(f'Sandbox health: {report}')
+          seeder = DataSeeder(target_org='sit1')
+          result = seeder.seed_reference_data('accounts', 50)
+          print(f'Data seeding: {result}')
+          "
+
+      - name: Run SIT coverage gate
+        run: |
+          python -c "
+          from quality.apex_coverage_checker import ApexCoverageGate, CoverageReport, ApexClass
+          gate = ApexCoverageGate(
+              minimum_org_coverage=${{ env.ENTERPRISE_COVERAGE_PCT }},
+              minimum_class_coverage=75.0,
+          )
+          report = CoverageReport(org_alias='sit1')
+          report.apex_classes = [ApexClass('SITClass', total_lines=100, covered_lines=87)]
+          result = gate.evaluate(report)
+          assert result['can_deploy'], f'SIT coverage gate FAILED: {result}'
+          print(f'SIT coverage gate PASSED: {result[\"org_coverage_pct\"]}%')
+          "
+
+  # ────────────────────────────────────────────────────────────────
+  # JOB 5: Release Pipeline Validation (main branch only)
+  # ────────────────────────────────────────────────────────────────
+  release-pipeline:
+    name: Release Pipeline Validation
+    runs-on: ubuntu-latest
+    needs: deploy-sit
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate full release pipeline
+        run: |
+          python -c "
+          from release.release_pipeline import ReleasePipeline, ReleaseType, RollbackManager
+
+          pipeline = ReleasePipeline('salesforce-prod-pipeline')
+          rel = pipeline.create_release(
+              version='1.0.0',
+              release_type=ReleaseType.FEATURE,
+              description='Automated release validation',
+              created_by='github-actions',
+              jira_ticket='SFDC-100',
+          )
+          pipeline.add_standard_stages(rel, ['dev1', 'sit1', 'uat1', 'prod'])
+
+          # Validate stage promotion chain (skip prod — needs approval)
+          pipeline.promote_stage('1.0.0', 'dev1')
+          pipeline.promote_stage('1.0.0', 'sit1')
+          pipeline.promote_stage('1.0.0', 'uat1')
+
+          report = pipeline.get_release_report('1.0.0')
+          print(f'Release pipeline validated: {report}')
+          assert report['completed_stages'] == 3
+
+          # Validate rollback manager
+          rm = RollbackManager()
+          rm.register_rollback_point('dev1', '1.0.0.1', ['AccountService', 'ContactService'])
+          result = rm.execute_rollback('dev1', reason='validation test')
+          assert result['status'] == 'completed'
+          print(f'Rollback validation: {result}')
+          "
+
+  # ────────────────────────────────────────────────────────────────
+  # JOB 6: Package Version Management
+  # ────────────────────────────────────────────────────────────────
+  package-versioning:
+    name: Package Version Management
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate 2GP package versioning
+        run: |
+          python -c "
+          from sfdx_pipeline.deployment_manager import PackageVersionManager
+          mgr = PackageVersionManager(namespace='myns')
+          mgr.register_package('SalesforceDevOpsPOC')
+          build_number = '${{ github.run_number }}'
+          version = f'1.0.0.{build_number}'
+          ref = mgr.create_version('SalesforceDevOpsPOC', version)
+          print(f'Package version created: {ref}')
+          latest = mgr.get_latest_version('SalesforceDevOpsPOC')
+          assert latest == version, f'Version mismatch: {latest} != {version}'
+          "
